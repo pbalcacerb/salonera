@@ -164,6 +164,15 @@ class TenantRepository:
         ).mappings().first()
         return _map_tenant(row) if row else None
 
+    def list_active(self) -> list[Tenant]:
+        rows = self._session.execute(
+            text(
+                f"SELECT {TENANT_COLUMNS} FROM tenants WHERE is_active = TRUE "
+                "ORDER BY created_at, id"
+            )
+        ).mappings().all()
+        return [_map_tenant(row) for row in rows]
+
 
 def _tenant_params(tenant: Tenant) -> dict[str, Any]:
     return {
@@ -219,6 +228,16 @@ class StaffRepository:
             {"tenant_id": tenant_id},
         ).mappings().all()
         return [_map_staff(row) for row in rows]
+
+    def get_owner(self, tenant_id: UUID) -> Staff | None:
+        row = self._session.execute(
+            text(
+                "SELECT * FROM staff WHERE tenant_id = :tenant_id AND role = 'OWNER' "
+                "AND is_active = TRUE ORDER BY created_at, id LIMIT 1"
+            ),
+            {"tenant_id": tenant_id},
+        ).mappings().first()
+        return _map_staff(row) if row else None
 
 
 class ServiceRepository:
@@ -301,6 +320,23 @@ class AppointmentRepository:
             {
                 "tenant_id": tenant_id,
                 "staff_id": staff_id,
+                "range_start": range_start,
+                "range_end": range_end,
+            },
+        ).mappings().all()
+        return [_map_appointment(row) for row in rows]
+
+    def list_confirmed_in_range(
+        self, tenant_id: UUID, range_start: datetime, range_end: datetime
+    ) -> list[Appointment]:
+        rows = self._session.execute(
+            text(
+                "SELECT * FROM appointments WHERE tenant_id = :tenant_id "
+                "AND status = 'CONFIRMED' AND starts_at >= :range_start "
+                "AND starts_at <= :range_end ORDER BY starts_at, id"
+            ),
+            {
+                "tenant_id": tenant_id,
                 "range_start": range_start,
                 "range_end": range_end,
             },
@@ -601,3 +637,52 @@ class WaMessageLogRepository:
             },
         ).scalar_one()
         return int(total)
+
+    def counts_monthly_outbound(
+        self, tenant_id: UUID, year: int, month: int
+    ) -> dict[str, int]:
+        start, end = _month_bounds(year, month)
+        rows = self._session.execute(
+            text(
+                "SELECT category, COUNT(*) AS total FROM wa_message_log "
+                "WHERE tenant_id = :tenant_id AND direction = 'OUTBOUND' "
+                "AND created_at >= :start AND created_at < :end GROUP BY category"
+            ),
+            {"tenant_id": tenant_id, "start": start, "end": end},
+        ).mappings().all()
+        counts = {category.value: 0 for category in WaCategory}
+        for row in rows:
+            counts[row["category"]] = int(row["total"])
+        return counts
+
+    def total_monthly_cost_usd(self, tenant_id: UUID, year: int, month: int) -> Decimal:
+        start, end = _month_bounds(year, month)
+        total = self._session.execute(
+            text(
+                "SELECT COALESCE(SUM(estimated_cost_usd), 0) FROM wa_message_log "
+                "WHERE tenant_id = :tenant_id AND direction = 'OUTBOUND' "
+                "AND created_at >= :start AND created_at < :end"
+            ),
+            {"tenant_id": tenant_id, "start": start, "end": end},
+        ).scalar_one()
+        return Decimal(total).quantize(RATE_QUANTUM, rounding=ROUND_HALF_UP)
+
+    def has_inbound_from_phone_since(
+        self, tenant_id: UUID, phone_e164: str, since: datetime
+    ) -> bool:
+        row = self._session.execute(
+            text(
+                "SELECT 1 FROM wa_message_log WHERE tenant_id = :tenant_id "
+                "AND direction = 'INBOUND' AND recipient_phone_e164 = :phone "
+                "AND created_at >= :since LIMIT 1"
+            ),
+            {"tenant_id": tenant_id, "phone": phone_e164, "since": since},
+        ).first()
+        return row is not None
+
+
+def _month_bounds(year: int, month: int) -> tuple[datetime, datetime]:
+    start = datetime(year, month, 1, tzinfo=UTC)
+    next_year = year + 1 if month == 12 else year
+    next_month = 1 if month == 12 else month + 1
+    return start, datetime(next_year, next_month, 1, tzinfo=UTC)

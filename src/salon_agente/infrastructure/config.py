@@ -2,6 +2,7 @@
 
 from functools import lru_cache
 
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEFAULT_DATABASE_URL = "postgresql+psycopg://salon:salon_dev@localhost:5433/salonera"
@@ -28,6 +29,13 @@ class Settings(BaseSettings):
     meta_verify_token: str = ""
     meta_access_token: str = ""
     meta_phone_number_id: str = ""
+    admin_api_key: str = ""
+
+    @model_validator(mode="after")
+    def _require_admin_key_in_production(self) -> "Settings":
+        if self.app_env == "production" and not self.admin_api_key:
+            raise ValueError("ADMIN_API_KEY es obligatorio cuando APP_ENV=production")
+        return self
 
 
 @lru_cache
