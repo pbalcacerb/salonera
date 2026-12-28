@@ -1,16 +1,19 @@
 """Repositorios base con aislamiento multi-tenant obligatorio."""
 
-from datetime import UTC, datetime
-from decimal import Decimal
+from datetime import UTC, date, datetime, time, timedelta, timezone
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy import RowMapping, text
 from sqlalchemy.orm import Session
 
+from salon_agente.domain.commissions import ZERO
+from salon_agente.domain.ledger import LedgerEntry
 from salon_agente.domain.models import (
     Appointment,
     AppointmentStatus,
+    Commission,
     PaymentMethod,
     PaymentSplit,
     ProductSource,
@@ -23,6 +26,9 @@ from salon_agente.domain.models import (
     WaCategory,
     WaMessageLog,
 )
+
+AST = timezone(timedelta(hours=-4), "AST")
+RATE_QUANTUM = Decimal("0.0001")
 
 TENANT_COLUMNS = (
     "id, name, phone_number_id, owner_phone_e164, monthly_wa_utility_quota, "
@@ -110,6 +116,19 @@ def _map_payment_split(row: RowMapping) -> PaymentSplit:
         method=PaymentMethod(row["method"]),
         amount=Decimal(row["amount"]),
         reference=row["reference"],
+        created_at=row["created_at"],
+    )
+
+
+def _map_commission(row: RowMapping) -> Commission:
+    return Commission(
+        id=row["id"],
+        tenant_id=row["tenant_id"],
+        transaction_id=row["transaction_id"],
+        staff_id=row["staff_id"],
+        base_amount=Decimal(row["base_amount"]),
+        rate=Decimal(row["rate"]),
+        amount=Decimal(row["amount"]),
         created_at=row["created_at"],
     )
 
@@ -375,6 +394,127 @@ class TransactionRepository:
             {"tenant_id": tenant_id, "transaction_id": transaction_id},
         ).mappings().all()
         return _map_transaction(tx_row), [_map_payment_split(row) for row in split_rows]
+
+    def get_latest_pending_for_staff(
+        self, tenant_id: UUID, staff_id: UUID
+    ) -> Transaction | None:
+        row = self._session.execute(
+            text(
+                "SELECT * FROM transactions WHERE tenant_id = :tenant_id "
+                "AND staff_id = :staff_id AND status = 'PENDING_CONFIRM' "
+                "ORDER BY created_at DESC, id DESC LIMIT 1"
+            ),
+            {"tenant_id": tenant_id, "staff_id": staff_id},
+        ).mappings().first()
+        return _map_transaction(row) if row else None
+
+    def confirm_transaction(
+        self,
+        tenant_id: UUID,
+        transaction_id: UUID,
+        commission_amount: Decimal,
+        staff_id: UUID,
+        *,
+        rate: Decimal | None = None,
+    ) -> tuple[Transaction, Commission]:
+        if not isinstance(commission_amount, Decimal):
+            raise ValueError("commission_amount debe ser Decimal")
+        with self._session.begin_nested():
+            tx_row = self._session.execute(
+                text(
+                    "UPDATE transactions SET status = 'CONFIRMED', updated_at = now() "
+                    "WHERE tenant_id = :tenant_id AND id = :transaction_id "
+                    "AND status = 'PENDING_CONFIRM' RETURNING *"
+                ),
+                {"tenant_id": tenant_id, "transaction_id": transaction_id},
+            ).mappings().first()
+            if tx_row is None:
+                raise ValueError("Transacción pendiente no encontrada para confirmar")
+            transaction = _map_transaction(tx_row)
+            resolved_rate = _resolve_commission_rate(
+                transaction.total_amount, commission_amount, rate
+            )
+            commission_row = self._session.execute(
+                text(
+                    "INSERT INTO commissions (tenant_id, transaction_id, staff_id, "
+                    "base_amount, rate, amount) VALUES (:tenant_id, :transaction_id, "
+                    ":staff_id, :base_amount, :rate, :amount) RETURNING *"
+                ),
+                {
+                    "tenant_id": tenant_id,
+                    "transaction_id": transaction_id,
+                    "staff_id": staff_id,
+                    "base_amount": transaction.total_amount,
+                    "rate": resolved_rate,
+                    "amount": commission_amount,
+                },
+            ).mappings().one()
+            commission = _map_commission(commission_row)
+        return transaction, commission
+
+    def void_transaction(self, tenant_id: UUID, transaction_id: UUID) -> Transaction:
+        row = self._session.execute(
+            text(
+                "UPDATE transactions SET status = 'VOIDED', updated_at = now() "
+                "WHERE tenant_id = :tenant_id AND id = :transaction_id "
+                "AND status = 'PENDING_CONFIRM' RETURNING *"
+            ),
+            {"tenant_id": tenant_id, "transaction_id": transaction_id},
+        ).mappings().first()
+        if row is None:
+            raise ValueError("Transacción pendiente no encontrada para anular")
+        self._session.flush()
+        return _map_transaction(row)
+
+    def list_confirmed_for_date(
+        self, tenant_id: UUID, target_date: date | datetime
+    ) -> list[LedgerEntry]:
+        day = target_date.date() if isinstance(target_date, datetime) else target_date
+        start = datetime.combine(day, time(0, 0), tzinfo=AST).astimezone(UTC)
+        end = start + timedelta(days=1)
+        tx_rows = self._session.execute(
+            text(
+                "SELECT * FROM transactions WHERE tenant_id = :tenant_id "
+                "AND status = 'CONFIRMED' AND created_at >= :start AND created_at < :end "
+                "ORDER BY created_at, id"
+            ),
+            {"tenant_id": tenant_id, "start": start, "end": end},
+        ).mappings().all()
+        entries: list[LedgerEntry] = []
+        for tx_row in tx_rows:
+            transaction = _map_transaction(tx_row)
+            split_rows = self._session.execute(
+                text(
+                    "SELECT * FROM payment_splits WHERE tenant_id = :tenant_id "
+                    "AND transaction_id = :transaction_id ORDER BY created_at, id"
+                ),
+                {"tenant_id": tenant_id, "transaction_id": transaction.id},
+            ).mappings().all()
+            commission_rows = self._session.execute(
+                text(
+                    "SELECT * FROM commissions WHERE tenant_id = :tenant_id "
+                    "AND transaction_id = :transaction_id ORDER BY created_at, id"
+                ),
+                {"tenant_id": tenant_id, "transaction_id": transaction.id},
+            ).mappings().all()
+            entries.append(
+                LedgerEntry(
+                    transaction=transaction,
+                    splits=tuple(_map_payment_split(row) for row in split_rows),
+                    commissions=tuple(_map_commission(row) for row in commission_rows),
+                )
+            )
+        return entries
+
+
+def _resolve_commission_rate(
+    base_amount: Decimal, commission_amount: Decimal, rate: Decimal | None
+) -> Decimal:
+    if rate is not None:
+        return Decimal(rate)
+    if base_amount == ZERO:
+        return Decimal("0.0000")
+    return (commission_amount / base_amount).quantize(RATE_QUANTUM, rounding=ROUND_HALF_UP)
 
 
 def _map_wa_message_log(row: RowMapping) -> WaMessageLog:

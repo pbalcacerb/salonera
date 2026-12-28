@@ -7,6 +7,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from salon_agente.application.client_agent import ClientAgent
+from salon_agente.application.staff_agent import StaffAgent
 from salon_agente.domain.messaging import (
     InboundMessage,
     Lane,
@@ -82,6 +83,7 @@ class MessageRouter:
         session: Session,
         gateway: MessagingGateway | None = None,
         client_agent: ClientAgent | None = None,
+        staff_agent: StaffAgent | None = None,
     ) -> None:
         self._session = session
         self._staff = StaffRepository(session)
@@ -90,6 +92,7 @@ class MessageRouter:
         self._gateway: MessagingGateway = gateway or MockWhatsAppAdapter()
         self._quota_guard = QuotaGuard(self._messages)
         self._client_agent = client_agent
+        self._staff_agent = staff_agent
 
     @property
     def gateway(self) -> MessagingGateway:
@@ -120,6 +123,8 @@ class MessageRouter:
         }
         if lane is Lane.CARRIL_A_CLIENT and self._client_agent is not None:
             self._handle_client_message(inbound, result)
+        if lane is Lane.CARRIL_B_STAFF and self._staff_agent is not None:
+            self._handle_staff_message(inbound, result)
         return result
 
     # Alias corto para consumidores que lo prefieran.
@@ -136,6 +141,33 @@ class MessageRouter:
         result["reply"] = agent_result.reply_text
         result["escalated"] = agent_result.escalated
         result["tool_calls_used"] = agent_result.tool_calls_used
+        if not agent_result.reply_text:
+            return
+        tenant = self._tenants.get_by_id(inbound.tenant_id)
+        if tenant is None:
+            return
+        outbound = OutboundMessage(
+            tenant_id=inbound.tenant_id,
+            to_phone=inbound.from_phone,
+            text=agent_result.reply_text,
+            category=MessageCategory.SERVICE,
+        )
+        self.send_message(tenant, outbound)
+
+    def _handle_staff_message(
+        self, inbound: InboundMessage, result: dict[str, Any]
+    ) -> None:
+        if not inbound.text:
+            return
+        staff = self._staff.get_by_phone(inbound.tenant_id, inbound.from_phone)
+        if staff is None or not staff.is_active:
+            return
+        agent_result = self._staff_agent.handle_message(
+            inbound.tenant_id, staff, inbound.text
+        )
+        result["reply"] = agent_result.reply_text
+        if agent_result.summary is not None:
+            result["summary"] = agent_result.summary
         if not agent_result.reply_text:
             return
         tenant = self._tenants.get_by_id(inbound.tenant_id)

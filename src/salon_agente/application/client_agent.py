@@ -49,6 +49,7 @@ class AgentResult:
     reply_text: str
     escalated: bool = False
     tool_calls_used: int = 0
+    summary: Any | None = None
 
 
 ToolExecutorFactory = Callable[[UUID, str], ClientToolExecutor]
