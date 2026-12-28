@@ -13,11 +13,15 @@ from pydantic import BaseModel
 from salon_agente.application.client_agent import ClientAgent
 from salon_agente.application.message_router import MessageRouter
 from salon_agente.domain.messaging import InboundMessage
-from salon_agente.infrastructure.config import get_settings
+from salon_agente.infrastructure.config import Settings, get_settings
 from salon_agente.infrastructure.db.connection import session_scope
 from salon_agente.infrastructure.db.repositories import TenantRepository
 from salon_agente.infrastructure.llm.deepseek_client import DeepSeekClient
 from salon_agente.infrastructure.llm.mock_llm import MockLLMClient
+from salon_agente.infrastructure.messaging.factory import (
+    build_audio_transcriber,
+    build_messaging_gateway,
+)
 from salon_agente.infrastructure.messaging.meta_parser import (
     ParsedInboundMessage,
     parse_meta_webhook,
@@ -41,17 +45,39 @@ def verify_whatsapp_webhook(
     raise HTTPException(status_code=403, detail="Verificación de webhook fallida")
 
 
-def _process_parsed_message(parsed: ParsedInboundMessage) -> bool:
+def _transcribe_audio(parsed: ParsedInboundMessage, settings: Settings) -> str | None:
+    """Descarga y transcribe una nota de voz si el gateway soporta medios."""
+    if parsed.message_type != "audio" or not parsed.media_id:
+        return parsed.text
+    gateway = build_messaging_gateway(settings)
+    download_media = getattr(gateway, "download_media", None)
+    if not callable(download_media):
+        return parsed.text
+    try:
+        audio_bytes, mime_type = download_media(parsed.media_id)
+        transcriber = build_audio_transcriber(settings)
+        return transcriber.transcribe(audio_bytes, mime_type)
+    finally:
+        close_gateway = getattr(gateway, "close", None)
+        if callable(close_gateway):
+            close_gateway()
+
+
+def _process_parsed_message(
+    parsed: ParsedInboundMessage, settings: Settings | None = None
+) -> bool:
+    resolved_settings = settings or get_settings()
     with session_scope() as session:
         tenant = TenantRepository(session).get_by_phone_number_id(parsed.phone_number_id)
         if tenant is None:
             return False
+        text = _transcribe_audio(parsed, resolved_settings)
         inbound = InboundMessage(
             tenant_id=tenant.id,
             meta_message_id=parsed.meta_message_id,
             from_phone=parsed.from_phone,
             message_type=parsed.message_type,
-            text=parsed.text,
+            text=text,
             media_id=parsed.media_id,
             received_at=parsed.received_at or datetime.now(UTC),
         )
