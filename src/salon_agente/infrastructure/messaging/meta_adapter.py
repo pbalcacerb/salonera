@@ -1,6 +1,7 @@
 """Adaptador real de WhatsApp Cloud API (Meta Graph API) usando httpx."""
 
 from typing import Any
+from uuid import uuid4
 
 import httpx
 
@@ -61,20 +62,94 @@ class MetaWhatsAppAdapter:
 
     def send_message(self, msg: OutboundMessage) -> str:
         """Envía un mensaje de texto y devuelve el id asignado por Meta."""
-        url = self._graph_url(f"{self._phone_number_id}/messages")
         payload: dict[str, Any] = {
             "messaging_product": "whatsapp",
             "to": msg.to_phone,
             "type": "text",
             "text": {"body": msg.text},
         }
-        headers = {**self._auth_headers(), "Content-Type": "application/json"}
+        return self._send_payload(payload)
+
+    def send_template(
+        self,
+        to_phone: str,
+        template_name: str,
+        language_code: str,
+        body_params: list[str],
+        idempotency_key: str | None = None,
+    ) -> str:
+        """Envía un mensaje de plantilla (p. ej. UTILITY fuera de la ventana de 24 h)."""
+        template: dict[str, Any] = {
+            "name": template_name,
+            "language": {"code": language_code},
+        }
+        if body_params:
+            template["components"] = [
+                {
+                    "type": "body",
+                    "parameters": [{"type": "text", "text": param} for param in body_params],
+                }
+            ]
+        payload: dict[str, Any] = {
+            "messaging_product": "whatsapp",
+            "to": to_phone,
+            "type": "template",
+            "template": template,
+        }
+        return self._send_payload(payload, idempotency_key)
+
+    def check_token_health(self) -> dict[str, Any]:
+        """Consulta /me/permissions y devuelve los permisos activos sin exponer el token."""
+        url = self._graph_url("me/permissions")
+        try:
+            response = self._request("GET", url, headers=self._auth_headers())
+            data = self._json_object(response)
+        except MetaAPIError as exc:
+            return {
+                "ok": False,
+                "permissions": [],
+                "error": self._sanitize_error(str(exc)),
+            }
+        except Exception:
+            return {
+                "ok": False,
+                "permissions": [],
+                "error": "Error inesperado al consultar permisos de Meta",
+            }
+        return {"ok": True, "permissions": self._extract_granted_permissions(data)}
+
+    def _send_payload(self, payload: dict[str, Any], idempotency_key: str | None = None) -> str:
+        url = self._graph_url(f"{self._phone_number_id}/messages")
+        headers = {
+            **self._auth_headers(),
+            "Content-Type": "application/json",
+            "X-FB-Idempotency-Key": idempotency_key or str(uuid4()),
+        }
         response = self._request("POST", url, headers=headers, json=payload)
         data = self._json_object(response)
         message_id = self._extract_message_id(data)
         if not message_id:
             raise MetaAPIError("Respuesta de Meta sin messages[0].id")
         return message_id
+
+    def _sanitize_error(self, message: str) -> str:
+        if self._access_token:
+            return message.replace(self._access_token, "***")
+        return message
+
+    @staticmethod
+    def _extract_granted_permissions(data: dict[str, Any]) -> list[str]:
+        entries = data.get("data")
+        if not isinstance(entries, list):
+            return []
+        permissions: list[str] = []
+        for entry in entries:
+            if not isinstance(entry, dict) or entry.get("status") != "granted":
+                continue
+            permission = entry.get("permission")
+            if isinstance(permission, str) and permission:
+                permissions.append(permission)
+        return permissions
 
     def download_media(self, media_id: str) -> tuple[bytes, str]:
         """Obtiene la URL temporal de un medio y descarga sus bytes con su MIME type."""

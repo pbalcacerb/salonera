@@ -1,7 +1,7 @@
 """Pruebas unitarias de adaptadores reales de mensajería Meta y ASR DeepSeek."""
 
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -75,6 +75,149 @@ def test_meta_send_message_posts_exact_url_payload_and_headers() -> None:
         '"text":{"body":"Hola, tu cita es a las 10:00"}'
         "}"
     )
+
+
+def test_meta_send_message_sets_unique_idempotency_key_header() -> None:
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(200, json={"messages": [{"id": "wamid.1"}]})
+
+    adapter = _meta_adapter(handler)
+    message = _outbound()
+
+    adapter.send_message(message)
+    adapter.send_message(message)
+
+    keys = [request.headers["x-fb-idempotency-key"] for request in captured]
+    assert all(keys)
+    assert keys[0] != keys[1]
+    for key in keys:
+        assert uuid4_from_str(key)
+
+
+def uuid4_from_str(value: str) -> bool:
+    try:
+        return UUID(value).version == 4
+    except ValueError:
+        return False
+
+
+def test_meta_send_template_posts_template_payload_and_idempotency_key() -> None:
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(200, json={"messages": [{"id": "wamid.tpl.1"}]})
+
+    adapter = _meta_adapter(handler)
+
+    result = adapter.send_template(
+        to_phone="+18095551234",
+        template_name="recordatorio_cita",
+        language_code="es",
+        body_params=["Ana", "10:00"],
+        idempotency_key="recordatorio-cita-123",
+    )
+
+    assert result == "wamid.tpl.1"
+    assert len(captured) == 1
+    request = captured[0]
+    assert request.method == "POST"
+    assert str(request.url) == "https://graph.facebook.com/v21.0/PNID-1/messages"
+    assert request.headers["authorization"] == f"Bearer {SECRET_META_TOKEN}"
+    assert request.headers["x-fb-idempotency-key"] == "recordatorio-cita-123"
+    assert request.read().decode() == (
+        "{"
+        '"messaging_product":"whatsapp",'
+        '"to":"+18095551234",'
+        '"type":"template",'
+        '"template":{'
+        '"name":"recordatorio_cita",'
+        '"language":{"code":"es"},'
+        '"components":[{"type":"body","parameters":['
+        '{"type":"text","text":"Ana"},'
+        '{"type":"text","text":"10:00"}'
+        "]}]"
+        "}"
+        "}"
+    )
+
+
+def test_meta_send_template_generates_idempotency_key_when_omitted() -> None:
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(200, json={"messages": [{"id": "wamid.tpl.2"}]})
+
+    adapter = _meta_adapter(handler)
+
+    adapter.send_template("+18095551234", "recordatorio_cita", "es", [])
+
+    key = captured[0].headers["x-fb-idempotency-key"]
+    assert uuid4_from_str(key)
+    body = captured[0].read().decode()
+    assert '"template":{"name":"recordatorio_cita","language":{"code":"es"}}' in body
+
+
+def test_meta_check_token_health_returns_active_permissions() -> None:
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {"permission": "whatsapp_business_messaging", "status": "granted"},
+                    {"permission": "business_management", "status": "declined"},
+                    {"permission": "whatsapp_business_management", "status": "granted"},
+                ]
+            },
+        )
+
+    adapter = _meta_adapter(handler)
+
+    result = adapter.check_token_health()
+
+    assert result == {
+        "ok": True,
+        "permissions": ["whatsapp_business_messaging", "whatsapp_business_management"],
+    }
+    assert len(captured) == 1
+    request = captured[0]
+    assert request.method == "GET"
+    assert str(request.url) == "https://graph.facebook.com/v21.0/me/permissions"
+    assert request.headers["authorization"] == f"Bearer {SECRET_META_TOKEN}"
+
+
+def test_meta_check_token_health_sanitizes_errors_without_token() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, json={"error": {"message": "token inválido"}})
+
+    adapter = _meta_adapter(handler)
+
+    result = adapter.check_token_health()
+
+    assert result["ok"] is False
+    assert result["permissions"] == []
+    assert "401" in result["error"]
+    assert SECRET_META_TOKEN not in str(result)
+
+
+def test_meta_check_token_health_sanitizes_network_errors() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(f"fallo con {SECRET_META_TOKEN}", request=request)
+
+    adapter = _meta_adapter(handler)
+
+    result = adapter.check_token_health()
+
+    assert result["ok"] is False
+    assert result["permissions"] == []
+    assert SECRET_META_TOKEN not in str(result)
 
 
 @pytest.mark.parametrize("status_code", [401, 500])
